@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+# テキストを読み上げる（macOS 専用）。既定は Irodori-TTS の Core ML 版を常駐サーバーで動かす。
+# --engine chibi なら chibi-tts（chibi-runtime の WebAssembly を JavaScriptCore で動かす tts/chibi）で読み上げる。
+# 読み上げのプログラムが使えないときや --say のときは macOS の say で読み上げる。
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage: speak [-c] [-f file]... [--engine irodori|chibi|say] [-r reference.wav] [--voice name]
+             [--speed N] [-o out.wav [--no-play]] [--say] [text...]
+
+  -c         クリップボードの内容を読み上げる文に足す
+  -f file    ファイルの内容を読み上げる文に足す（何回でも）
+  --engine E 読み上げに使うもの（省略時は LLM_SPEAK_ENGINE、既定 irodori）
+               irodori: Irodori-TTS（Core ML）。初回は約 1.5 GB を取得し、モデルの読み込みに約 15 秒かかる
+               chibi:   chibi-tts（WebAssembly）。初回は約 10 MB を取得する。すぐ読み上げ始める
+               say:     macOS の say
+  -r wav     irodori: 声を固定するための参照音声（省略時は LLM_SPEAK_REF_WAV）
+  --voice V  chibi: 声（mio か yamato。省略時は LLM_SPEAK_CHIBI_VOICE、既定 mio）
+  --speed N  話す速さの倍率。省略時は irodori なら LLM_SPEAK_SPEED（既定 1.25）、
+             chibi なら LLM_SPEAK_CHIBI_SPEED（既定 1.0。0.25〜4）。say には効かない
+  -o wav     読み上げた音声を WAV に保存する（声を固定する参照音声を作るのに使える）。say では使えない
+  --no-play  -o と一緒に使い、読み上げずに保存だけする
+  --say      --engine say と同じ
+  -h         このヘルプを表示
+
+読み上げる文は「引数 → 標準入力 → -c → -f」の順に、空行をはさんでつなげる。
+標準入力は、パイプかリダイレクトのときだけ読む。
+  ask -1 "Swift とは？" | speak
+  speak -c
+  speak -f note.txt
+
+irodori は、初回と、しばらく使わなかった後は、モデルの読み込みに約 15 秒かかる。
+読み込んだモデルは LLM_SPEAK_IDLE_MIN 分（既定 10 分）使われなければ解放する。
+USAGE
+}
+
+# シンボリックリンク経由で呼ばれても本体の場所を解決する
+source_path="${BASH_SOURCE[0]}"
+while [ -L "$source_path" ]; do
+  link_dir="$(cd "$(dirname "$source_path")" && pwd)"
+  source_path="$(readlink "$source_path")"
+  case "$source_path" in
+    /*) ;;
+    *) source_path="$link_dir/$source_path" ;;
+  esac
+done
+root_dir="$(cd "$(dirname "$source_path")/.." && pwd)"
+
+# 環境ごとの設定。すでに環境変数があればそちらを優先する。
+saved_model_dir="${LLM_SPEAK_COREML_DIR-}"
+saved_idle="${LLM_SPEAK_IDLE_MIN-}"
+saved_ref="${LLM_SPEAK_REF_WAV-}"
+saved_player="${LLM_SPEAK_PLAYER-}"
+saved_speed="${LLM_SPEAK_SPEED-}"
+saved_engine="${LLM_SPEAK_ENGINE-}"
+saved_chibi_voice="${LLM_SPEAK_CHIBI_VOICE-}"
+saved_chibi_speed="${LLM_SPEAK_CHIBI_SPEED-}"
+saved_chibi_dir="${LLM_SPEAK_CHIBI_DIR-}"
+# 設定ファイル（~/.config/local-llm-tools/config）。なければ以前の置き場所（config.local）を読む
+config_file="${XDG_CONFIG_HOME:-$HOME/.config}/local-llm-tools/config"
+if [ ! -f "$config_file" ]; then
+  config_file="$root_dir/config.local"
+fi
+if [ -f "$config_file" ]; then
+  # shellcheck disable=SC1090
+  . "$config_file"
+fi
+export LLM_SPEAK_COREML_DIR="${saved_model_dir:-${LLM_SPEAK_COREML_DIR-}}"
+export LLM_SPEAK_IDLE_MIN="${saved_idle:-${LLM_SPEAK_IDLE_MIN-}}"
+export LLM_SPEAK_REF_WAV="${saved_ref:-${LLM_SPEAK_REF_WAV-}}"
+export LLM_SPEAK_PLAYER="${saved_player:-${LLM_SPEAK_PLAYER-}}"
+LLM_SPEAK_SPEED="${saved_speed:-${LLM_SPEAK_SPEED-}}"
+LLM_SPEAK_ENGINE="${saved_engine:-${LLM_SPEAK_ENGINE-}}"
+LLM_SPEAK_CHIBI_VOICE="${saved_chibi_voice:-${LLM_SPEAK_CHIBI_VOICE-}}"
+LLM_SPEAK_CHIBI_SPEED="${saved_chibi_speed:-${LLM_SPEAK_CHIBI_SPEED-}}"
+LLM_SPEAK_CHIBI_DIR="${saved_chibi_dir:-${LLM_SPEAK_CHIBI_DIR-}}"
+
+engine=""
+ref_wav=""
+voice=""
+speed=""
+use_clip=0
+files=()
+output=""
+no_play=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --say|--engine)
+      if [ "$1" = "--say" ]; then
+        value=say; shift
+      else
+        if [ $# -lt 2 ]; then echo "speak: --engine に irodori、chibi、say のどれかが必要です" >&2; exit 2; fi
+        value="$2"; shift 2
+      fi
+      if [ -n "$engine" ] && [ "$engine" != "$value" ]; then
+        echo "speak: 読み上げに使うものを 2 つ指定しています: $engine と $value" >&2; exit 2
+      fi
+      engine="$value" ;;
+    -c) use_clip=1; shift ;;
+    -f)
+      if [ $# -lt 2 ]; then echo "speak: -f にファイルのパスが必要です" >&2; exit 2; fi
+      if [ ! -f "$2" ] || [ ! -r "$2" ]; then echo "speak: ファイルを読めません: $2" >&2; exit 2; fi
+      files+=("$2"); shift 2 ;;
+    -o)
+      if [ $# -lt 2 ]; then echo "speak: -o に保存先のパスが必要です" >&2; exit 2; fi
+      output="$2"; shift 2 ;;
+    --no-play) no_play=1; shift ;;
+    -r)
+      if [ $# -lt 2 ]; then echo "speak: -r に参照音声のパスが必要です" >&2; exit 2; fi
+      ref_wav="$2"; shift 2 ;;
+    --voice)
+      if [ $# -lt 2 ]; then echo "speak: --voice に声の名前が必要です" >&2; exit 2; fi
+      voice="$2"; shift 2 ;;
+    --speed)
+      if [ $# -lt 2 ]; then echo "speak: --speed に倍率が必要です" >&2; exit 2; fi
+      speed="$2"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; break ;;
+    -*) echo "speak: 不明なオプション: $1" >&2; usage >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+
+# 空でなければ、空行をはさんで読み上げる文に足す
+text=""
+append_text() {
+  if [ -n "$1" ]; then
+    text="${text:+$text
+
+}$1"
+  fi
+}
+append_text "$*"
+# 標準入力は、パイプかリダイレクトのときだけ読む（端末や、閉じられない入力では待たない）
+if [ -p /dev/stdin ] || [ -f /dev/stdin ]; then
+  append_text "$(cat)"
+fi
+if [ "$use_clip" -eq 1 ]; then
+  if ! command -v pbpaste >/dev/null 2>&1; then
+    echo "speak: クリップボードを読めません（pbpaste がありません）" >&2
+    exit 1
+  fi
+  append_text "$(pbpaste)"
+fi
+# bash 3.2 では、空の配列を "${files[@]}" で展開すると set -u でエラーになるため、この書き方にする
+for f in ${files[@]+"${files[@]}"}; do
+  append_text "$(cat "$f")"
+done
+if [ -z "$text" ]; then
+  echo "speak: テキストが空です" >&2
+  usage >&2
+  exit 2
+fi
+
+engine="${engine:-${LLM_SPEAK_ENGINE:-irodori}}"
+case "$engine" in
+  irodori|chibi|say) ;;
+  *) echo "speak: --engine は irodori、chibi、say のどれかです: $engine" >&2; exit 2 ;;
+esac
+if [ "$engine" = "chibi" ]; then
+  speed="${speed:-${LLM_SPEAK_CHIBI_SPEED:-1.0}}"
+  voice="${voice:-${LLM_SPEAK_CHIBI_VOICE:-mio}}"
+  if [ -n "$ref_wav" ]; then
+    echo "speak: -r は irodori の参照音声です。chibi の声は --voice（mio か yamato）で選んでください" >&2
+    exit 2
+  fi
+else
+  speed="${speed:-${LLM_SPEAK_SPEED:-1.25}}"
+  if [ -n "$voice" ]; then
+    echo "speak: --voice は --engine chibi のときだけ使えます（irodori の声は -r で固定する）" >&2
+    exit 2
+  fi
+fi
+case "$speed" in
+  ''|*[!0-9.]*|*.*.*|.) echo "speak: --speed は正の数で指定してください: $speed" >&2; exit 2 ;;
+esac
+export LLM_SPEAK_SPEED="$speed"
+
+if [ "$no_play" -eq 1 ] && [ -z "$output" ]; then
+  echo "speak: --no-play は -o と一緒に使ってください" >&2
+  exit 2
+fi
+if [ -n "$output" ]; then
+  if [ "$engine" = "say" ]; then
+    echo "speak: say のときは -o を使えません（-o は Irodori-TTS か chibi-tts の読み上げを保存する）" >&2
+    exit 2
+  fi
+  out_dir="$(dirname "$output")"
+  if [ ! -d "$out_dir" ] || [ ! -w "$out_dir" ]; then
+    echo "speak: 保存先のフォルダーに書き込めません: $out_dir" >&2
+    exit 2
+  fi
+  output="$(cd "$out_dir" && pwd)/$(basename "$output")"
+fi
+
+if [ -n "$ref_wav" ] && [ ! -f "$ref_wav" ]; then
+  echo "speak: 参照音声が見つかりません: $ref_wav" >&2
+  exit 2
+fi
+
+if ! command -v say >/dev/null 2>&1; then
+  echo "speak: say コマンドがありません。speak は macOS 専用です" >&2
+  exit 1
+fi
+
+chibi="$root_dir/tts/chibi/.build/release/chibi-speak"
+# chibi-runtime は Chrome 拡張と同じものを使う（git には入れず、scripts/fetch-chibi-runtime.sh で取る）
+chibi_runtime="$root_dir/chrome-extension/extension/vendor/chibi-runtime"
+# クライアント（tts/speak_client.py）は標準ライブラリだけで動くので、どの python3 でもよい
+python="$(command -v python3 || true)"
+if [ "$engine" = "irodori" ]; then
+  if [ -z "$python" ]; then
+    echo "speak: python3 が見つからないため say で読み上げます" >&2
+    engine=say
+  elif [ ! -x "$root_dir/tts/coreml/.build/release/irodori-coreml-server" ]; then
+    echo "speak: 読み上げサーバーがビルドされていないため say で読み上げます（swift build -c release --package-path $root_dir/tts/coreml）" >&2
+    engine=say
+  fi
+elif [ "$engine" = "chibi" ]; then
+  if [ ! -x "$chibi" ]; then
+    echo "speak: chibi-speak がビルドされていないため say で読み上げます（./install.sh でビルドする）" >&2
+    engine=say
+  elif [ ! -f "$chibi_runtime/js/tts.mjs" ]; then
+    echo "speak: chibi-runtime がないため say で読み上げます（$root_dir/scripts/fetch-chibi-runtime.sh で取得する）" >&2
+    engine=say
+  fi
+fi
+
+if [ "$engine" = "say" ]; then
+  if [ -n "$output" ]; then
+    echo "speak: Irodori も chibi も使えないので、-o で保存できません" >&2
+    exit 1
+  fi
+  printf '%s\n' "$text" | say
+  exit 0
+fi
+
+if [ "$engine" = "chibi" ]; then
+  chibi_args=(--runtime "$chibi_runtime" --models "${LLM_SPEAK_CHIBI_DIR:-$HOME/Library/Caches/chibi-runtime}"
+              --voice "$voice" --speed "$speed")
+  if [ -n "$output" ]; then chibi_args+=(-o "$output"); fi
+  if [ "$no_play" -eq 1 ]; then chibi_args+=(--no-play); fi
+  printf '%s\n' "$text" | "$chibi" "${chibi_args[@]}"
+  exit $?
+fi
+
+printf '%s\n' "$text" | SPEAK_REF_WAV="$ref_wav" SPEAK_OUTPUT="$output" SPEAK_NO_PLAY="$no_play" \
+  "$python" "$root_dir/tts/speak_client.py"

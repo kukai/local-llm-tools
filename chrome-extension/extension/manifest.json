@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "local-llm-tools",
+  "description": "Mac の ask と speak を Chrome から呼ぶ（Native Messaging）。読み上げは拡張だけでも動く（chibi-tts）",
+  "version": "0.4.0",
+  "minimum_chrome_version": "116",
+  "permissions": [
+    "nativeMessaging",
+    "contextMenus",
+    "storage",
+    "offscreen",
+    "activeTab",
+    "scripting"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "local-llm-tools",
+    "default_popup": "popup.html"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": false
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  }
+}

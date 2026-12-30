@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>chibi</title>
+<script>
+  // chibi.mjs を読み込む。読めなかったとき（MIME の型や WebAssembly の制限など）の理由を、Swift 側から読めるように残す
+  window.chibiLoaded = import("./chibi.mjs").catch((error) => {
+    window.chibiLoadError = String(error?.message ?? error);
+  });
+</script>
+</head>
+<body></body>
+</html>

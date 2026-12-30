@@ -1,0 +1,7 @@
+/* 読み上げのエンジン、速さ、声の欄（ポップアップとオプション画面で共通） */
+#settings label { display: block; margin: 0 0 10px; }
+#settings select { margin-left: 8px; }
+#settings .note { color: #555; margin: 4px 0 10px; word-break: break-all; }
+#settings .settings-status { min-height: 1.4em; margin: 8px 0 0; }
+.ng { color: #b00020; }
+#settings [hidden] { display: none; }

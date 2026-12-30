@@ -1,0 +1,7 @@
+// Signing.local.xcconfig にコピーして、自分の値に書き換える（コピーしたファイルは git に入らない）。
+
+// Apple Developer の Team ID（英数字 10 文字）
+DEVELOPMENT_TEAM = XXXXXXXXXX
+
+// 自分用の Bundle Identifier（行を消すと既定の com.kukai.localllmtools になる）
+LOCAL_BUNDLE_IDENTIFIER = com.example.localllmtools

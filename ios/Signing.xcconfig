@@ -1,0 +1,8 @@
+// 署名の設定。LocalLLMTools ターゲットの Debug と Release が読む。
+// 自分の Team ID はここに書かず、git に入らない Signing.local.xcconfig に書く（README の「ビルド」）。
+
+// あれば読む（なくてもエラーにしない）。
+#include? "Signing.local.xcconfig"
+
+// LOCAL_BUNDLE_IDENTIFIER は Signing.local.xcconfig で決める。なければ既定の値を使う。
+PRODUCT_BUNDLE_IDENTIFIER = $(LOCAL_BUNDLE_IDENTIFIER:default=com.kukai.localllmtools)

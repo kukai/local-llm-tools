@@ -1,0 +1,14 @@
+{
+  "originHash" : "b5f8177da018a1e5c30ac24236807238b43bfedb1f2e0837a2a4c6058f3a7111",
+  "pins" : [
+    {
+      "identity" : "irodori-tts-coreml",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/Corvelis/irodori-tts-coreml.git",
+      "state" : {
+        "revision" : "398f4c191b171a9b6b0b4554cae78f8fe5ec65c9"
+      }
+    }
+  ],
+  "version" : 3
+}

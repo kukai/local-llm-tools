@@ -1,0 +1,58 @@
+# 設定ファイルの雛形。~/.config/local-llm-tools/config（XDG_CONFIG_HOME に従う）にコピーして編集する
+# install.sh を実行すると、設定ファイルがなければこのファイルから作る
+# 以前の置き場所（このディレクトリの config.local）も、新しい場所に設定ファイルがなければ読む
+
+# ---- ask（質問・翻訳） ----
+# 使う LLM（fm / ollama）。空なら fm → ollama の順で使える方
+LLM_BACKEND=""
+
+# fm のモデル（system: オンデバイス / pcc: Private Cloud Compute。pcc は処理が端末の外で行われる）
+LLM_FM_MODEL="system"
+
+# Ollama のモデル。`ollama list` の NAME を指定する（Ollama を使うときだけ）
+LLM_OLLAMA_MODEL=""
+
+# 最後の発言からこの分数が過ぎたら、新しい会話にする
+ASK_TTL_MIN="30"
+
+# LLM に送る会話の履歴の上限（直近から数える）
+ASK_MAX_MSGS="20"
+
+# 翻訳で、これより長い本文は段落ごとに分けて訳す（文字数）
+ASK_CHUNK_CHARS="1200"
+
+# モデルへの指示（システムプロンプト）。空なら ask の既定の指示を使う
+ASK_SYSTEM=""
+
+# ---- speak（読み上げ。macOS 専用） ----
+# 読み上げモデル（Irodori-TTS v5-Small-MF の Core ML 版、INT8）の置き場所。初回に約 1.5 GB を取得する
+LLM_SPEAK_COREML_DIR="$HOME/Library/Caches/irodori-tts-coreml"
+
+# 話す速さの倍率。1.0 がモデル本来の速さ、1.25 で 1.25 倍速（音程は変わらない）
+LLM_SPEAK_SPEED="1.25"
+
+# 使われないままこの分数が過ぎたら、読み上げサーバーを終了してメモリを解放する
+LLM_SPEAK_IDLE_MIN="10"
+
+# 声を固定するための参照音声（WAV）。空なら声は固定しない
+LLM_SPEAK_REF_WAV=""
+
+# WAV を再生するコマンド
+LLM_SPEAK_PLAYER="afplay"
+
+# 読み上げに使うもの（irodori / chibi / say）。speak --engine で 1 回だけ変えられる。ask --speak もこれを使う
+LLM_SPEAK_ENGINE="irodori"
+
+# chibi-tts（speak --engine chibi）の声（mio / yamato）と、話す速さの倍率（0.25〜4。1.0 がモデル本来の速さ）
+LLM_SPEAK_CHIBI_VOICE="mio"
+LLM_SPEAK_CHIBI_SPEED="1.0"
+
+# chibi-tts のモデル（chibi-tts と chibi-yomi、約 10 MB）の置き場所。初回に取得する
+LLM_SPEAK_CHIBI_DIR="$HOME/Library/Caches/chibi-runtime"
+
+# ---- listen（文字起こし。macOS 26 以降） ----
+# 文字起こしの言語（BCP 47。例: ja-JP、en-US）。listen -l で 1 回だけ変えられる
+LLM_LISTEN_LOCALE="ja-JP"
+
+# マイクで聞き取るとき、話したあとこの秒数黙ったら終わる。0 なら黙っても終わらない（Enter か Ctrl-C で終える）
+LLM_LISTEN_SILENCE="3"

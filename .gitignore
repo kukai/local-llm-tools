@@ -1,0 +1,21 @@
+# macOS と Python が作るファイル
+.DS_Store
+__pycache__/
+
+config.local
+
+# Core ML 版サーバーのビルド結果
+tts/coreml/.build/
+
+# speak の chibi-tts 版のビルド結果
+tts/chibi/.build/
+
+# listen の文字起こしのビルド結果
+stt/.build/
+
+# scripts/fetch-chibi-runtime.sh が置く chibi-runtime
+chrome-extension/extension/vendor/
+ios/LocalLLMTools/Chibi.bundle/vendor/
+
+# scripts/package-extension.sh が作る Chrome 拡張の zip
+/dist/

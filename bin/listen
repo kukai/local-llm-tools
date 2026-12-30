@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# 音声ファイルかマイクの声を文字起こしする（macOS 26 以降）。macOS の SpeechAnalyzer を使い、端末の中で動く。
+# 結果は標準出力に出すので、ask や speak にパイプで渡せる。
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage: listen [-f file]... [-l locale] [-o out.txt] [-t sec] [--silence sec]
+
+  -f file        文字起こしする音声・動画のファイル（何回でも。空行をはさんで順に出す）
+                 省略するとマイクから聞き取る
+  -l locale      言語（省略時は LLM_LISTEN_LOCALE、既定 ja-JP）。例: en-US
+  -o file        結果を標準出力ではなくファイルに保存する
+  -t sec         マイク: 聞く時間の上限（秒）
+  --silence sec  マイク: 話したあとこの秒数黙ったら終わる（省略時は LLM_LISTEN_SILENCE、
+                 既定 3。0 なら黙っても終わらない）
+  -h             このヘルプを表示
+
+結果は確定した文から順に標準出力に出す。
+  listen -f 会議.m4a > 会議.txt
+  listen -f 会議.m4a | ask "要点を3行で"
+  listen | ask -e                    # 話した内容を英訳する
+  listen | ask -1 | speak            # 話して質問し、答えを読み上げる
+
+マイクは Enter、Ctrl-C、黙る（--silence）、-t のどれかで終わる。パイプの途中では
+Ctrl-C を押すと後ろの ask なども止まるので、Enter か黙って終える。
+初めて使う言語は、モデルの取得に時間がかかる。
+USAGE
+}
+
+# シンボリックリンク経由で呼ばれても本体の場所を解決する
+source_path="${BASH_SOURCE[0]}"
+while [ -L "$source_path" ]; do
+  link_dir="$(cd "$(dirname "$source_path")" && pwd)"
+  source_path="$(readlink "$source_path")"
+  case "$source_path" in
+    /*) ;;
+    *) source_path="$link_dir/$source_path" ;;
+  esac
+done
+root_dir="$(cd "$(dirname "$source_path")/.." && pwd)"
+transcriber="$root_dir/stt/.build/release/listen-transcriber"
+
+# 環境ごとの設定。すでに環境変数があればそちらを優先する。
+saved_locale="${LLM_LISTEN_LOCALE-}"
+saved_silence="${LLM_LISTEN_SILENCE-}"
+# 設定ファイル（~/.config/local-llm-tools/config）。なければ以前の置き場所（config.local）を読む
+config_file="${XDG_CONFIG_HOME:-$HOME/.config}/local-llm-tools/config"
+if [ ! -f "$config_file" ]; then
+  config_file="$root_dir/config.local"
+fi
+if [ -f "$config_file" ]; then
+  # shellcheck disable=SC1090
+  . "$config_file"
+fi
+locale="${saved_locale:-${LLM_LISTEN_LOCALE:-ja-JP}}"
+silence="${saved_silence:-${LLM_LISTEN_SILENCE:-3}}"
+max_seconds=0
+
+files=()
+output=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -f)
+      if [ $# -lt 2 ]; then echo "listen: -f にファイルのパスが必要です" >&2; exit 2; fi
+      if [ ! -f "$2" ] || [ ! -r "$2" ]; then echo "listen: ファイルを読めません: $2" >&2; exit 2; fi
+      files+=("$2"); shift 2 ;;
+    -l)
+      if [ $# -lt 2 ]; then echo "listen: -l に言語が必要です（例: ja-JP）" >&2; exit 2; fi
+      locale="$2"; shift 2 ;;
+    -o)
+      if [ $# -lt 2 ]; then echo "listen: -o に保存先のパスが必要です" >&2; exit 2; fi
+      output="$2"; shift 2 ;;
+    -t)
+      if [ $# -lt 2 ]; then echo "listen: -t に秒数が必要です" >&2; exit 2; fi
+      max_seconds="$2"; shift 2 ;;
+    --silence)
+      if [ $# -lt 2 ]; then echo "listen: --silence に秒数が必要です" >&2; exit 2; fi
+      silence="$2"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "listen: 不明な引数: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+if [ "$(uname -s)" != "Darwin" ]; then
+  echo "listen: macOS 専用です" >&2
+  exit 1
+fi
+major="$(sw_vers -productVersion | cut -d. -f1)"
+if [ "$major" -lt 26 ]; then
+  echo "listen: macOS 26 以降が必要です（この Mac は $(sw_vers -productVersion)）" >&2
+  exit 1
+fi
+if [ ! -x "$transcriber" ]; then
+  echo "listen: 文字起こしがビルドされていません（swift build -c release --package-path $root_dir/stt）" >&2
+  exit 1
+fi
+
+# ファイルがなければマイクから聞き取る
+if [ ${#files[@]} -eq 0 ]; then
+  args=(--locale "$locale" --mic --silence "$silence" --max-seconds "$max_seconds")
+else
+  args=(--locale "$locale" -- "${files[@]}")
+fi
+
+if [ -z "$output" ]; then
+  exec "$transcriber" "${args[@]}"
+fi
+
+out_dir="$(dirname "$output")"
+if [ ! -d "$out_dir" ] || [ ! -w "$out_dir" ]; then
+  echo "listen: 保存先のフォルダーに書き込めません: $out_dir" >&2
+  exit 2
+fi
+# 途中で失敗しても前の中身を壊さないよう、一時ファイルに書いてから置き換える
+tmp="$(mktemp "$out_dir/.listen.XXXXXX")"
+trap 'rm -f "$tmp"' EXIT
+"$transcriber" "${args[@]}" >"$tmp"
+chmod "$(printf '%o' $((0666 & ~$(umask))))" "$tmp"
+mv "$tmp" "$output"
+trap - EXIT
+echo "listen: 保存しました: $output" >&2

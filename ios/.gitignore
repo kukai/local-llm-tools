@@ -1,0 +1,11 @@
+build/
+DerivedData/
+xcuserdata/
+.swiftpm/
+*.xcuserstate
+
+# fetch-chibi-models.sh で取る chibi のモデル（約 10 MB）
+LocalLLMTools/Chibi.bundle/models/
+
+# 自分の Team ID と Bundle Identifier（Signing.local.xcconfig.example から作る）
+Signing.local.xcconfig

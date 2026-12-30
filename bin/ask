@@ -1,0 +1,573 @@
+#!/usr/bin/env python3
+"""ask — ローカル LLM（fm / Ollama）に質問・翻訳する。Python 3 の標準ライブラリだけで動く。
+
+標準出力には答えだけを出す（端末なら届いたそばから表示する）。進み具合や警告は標準エラーに出す。
+会話の履歴は ${XDG_STATE_HOME:-~/.local/state}/ask/<名前>.json に、fm と Ollama で同じ形で保存する。
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent  # シンボリックリンク経由でも本体の場所になる
+
+DEFAULTS = {
+    "LLM_BACKEND": "",  # 空なら fm → ollama の順で使える方
+    "LLM_FM_MODEL": "system",
+    "LLM_OLLAMA_MODEL": "",
+    "ASK_TTL_MIN": "30",  # 最後の発言からこの分数が過ぎたら新しい会話にする
+    "ASK_MAX_MSGS": "20",  # 送る履歴の上限（直近から数える）
+    "ASK_CHUNK_CHARS": "1200",  # 翻訳でこれより長い本文は段落ごとに分けて訳す
+    "ASK_SYSTEM": "あなたは簡潔に答えるアシスタントです。質問と同じ言語で回答してください。中国語は禁止。",
+}
+NOTE_EN = ("[英訳] 次の文章を自然な英語に翻訳してください。改行・Markdownの書式・コード・URL・固有名詞はそのまま保ち、"
+           "訳文のみを出力して説明は付けないでください。")
+NOTE_JA = ("[和訳] 次の文章を自然な日本語に翻訳してください。改行・Markdownの書式・コード・URL・固有名詞はそのまま保ち、"
+           "訳文のみを出力して説明は付けないでください。")
+
+HELP = """ask — ローカル LLM（fm / Ollama）に質問・翻訳する
+
+使い方:
+  ask 質問              会話の続きとして質問する（{ttl} 分使わないと新しい会話になる）
+  ask -e 本文           本文を英訳する（同じ会話の中で訳すので、続けて直せる）
+  ask -j 本文           本文を和訳する
+  ask -f ファイル ...   ファイルの内容を本文に足す（何回でも）
+  ask -c ...            クリップボードの内容を本文に足す
+  ask -n ...            会話をリセットしてから送る
+  ask -s 名前 ...       名前付きの別の会話を使う（省略時は default）
+  ask -1 ...            会話の履歴を使わず、1 回だけ質問する（スクリプト向け）
+  ask --speak ...       答えを表示したあと、speak で読み上げる（Markdown の記号やコードは読まない）
+  ask --speak --speed N ...  読み上げの速さの倍率（省略時は LLM_SPEAK_SPEED、既定 1.25）
+  ask -b fm|ollama ...  使う LLM の種類（省略時は LLM_BACKEND、なければ fm → ollama の順で使える方）
+  ask -m モデル ...     -b で選んだ LLM の中のモデル（fm は system / pcc、Ollama は ollama list の NAME。
+                        省略時は LLM_FM_MODEL / LLM_OLLAMA_MODEL）。LLM に合わない名前はエラーになる
+  ask --log [名前]      会話の履歴を表示する
+  ask --reset [名前]    会話の履歴を消す
+  ask -h                このヘルプを表示する
+
+例:
+  ask Pythonでリストを逆順にするには?
+  ask じゃあタプルの場合は?
+  ask -e 明日の会議は延期になりました
+  ask もう少しカジュアルに              ← 直前の訳を直す
+  ask -c -e | pbcopy                   クリップボードを英訳してクリップボードへ
+  git diff --staged | ask -n コミットメッセージを1行で
+  ask -f a.md -f b.md 違いは?
+
+メモ:
+  - 本文は「引数 → 標準入力 → -c → -f」の順に、空行をはさんでつなげる
+  - 標準入力は、パイプかリダイレクトのときだけ読む
+  - 翻訳で本文が {chunk} 文字を超えると、段落ごとに分けて訳す（コードブロックの途中では切らない）。
+    この場合は会話の履歴に残さないので、続けて直すことはできない
+  - 本文が - で始まるときは ask -- -1は? のように -- で区切る
+  - 履歴は {state}/<名前>.json に平文で保存する
+  - 設定は ~/.config/local-llm-tools/config（ASK_*、LLM_*）で変えられる
+  - 終了コード: 0 成功、1 実行時のエラー、2 使い方の誤り
+"""
+
+
+class AskError(Exception):
+    """実行時のエラー（終了コード 1）。メッセージはそのまま表示する。"""
+
+
+class UsageError(Exception):
+    """使い方の誤り（終了コード 2）。"""
+
+
+# ---------------------------------------------------------------- 設定
+
+
+def config_path() -> Path:
+    """設定ファイル（~/.config/local-llm-tools/config）。なければ以前の置き場所（config.local）。"""
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    path = Path(base) / "local-llm-tools" / "config"
+    return path if path.is_file() else ROOT / "config.local"
+
+
+def load_config() -> dict[str, str]:
+    """既定値 → 設定ファイル → 環境変数 の順に上書きする。"""
+    cfg = dict(DEFAULTS)
+    path = config_path()
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            m = re.match(r'\s*(?:export\s+)?([A-Z_][A-Z0-9_]*)=(.*)$', line)
+            if not m:
+                continue
+            value = m.group(2).strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            if value:  # 空の値は「既定値を使う」とみなす
+                cfg[m.group(1)] = os.path.expanduser(os.path.expandvars(value))
+    for key in list(cfg):
+        if os.environ.get(key):
+            cfg[key] = os.environ[key]
+    return cfg
+
+
+def state_dir() -> Path:
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(base) / "ask"
+
+
+def int_setting(cfg: dict[str, str], key: str) -> int:
+    try:
+        return max(1, int(cfg[key]))
+    except ValueError:
+        raise UsageError(f"{key} は正の整数にしてください: {cfg[key]}")
+
+
+# ---------------------------------------------------------------- LLM
+
+
+def fm_available() -> bool:
+    return shutil.which("fm") is not None
+
+
+def ollama_url() -> str:
+    host = os.environ.get("OLLAMA_HOST") or "localhost:11434"
+    if not host.startswith("http"):
+        host = "http://" + host
+    return host.rstrip("/")
+
+
+def ollama_available() -> bool:
+    try:
+        with urllib.request.urlopen(ollama_url() + "/api/version", timeout=2):
+            return True
+    except (urllib.error.URLError, OSError):
+        return False
+
+
+def choose_backend(requested: str, cfg: dict[str, str]) -> str:
+    name = requested or cfg["LLM_BACKEND"]
+    if name:
+        if name not in ("fm", "ollama"):
+            raise UsageError(f"LLM は fm か ollama で指定してください: {name}")
+        return name
+    if fm_available():
+        return "fm"
+    if ollama_available():
+        return "ollama"
+    raise AskError("使える LLM がありません（fm コマンドがなく、Ollama にも接続できません）")
+
+
+def run_fm(messages: list[dict], system: str, model: str, emit) -> str:
+    """fm に送る。履歴は「これまでの会話」としてテキストにまとめる（fm の transcript は使わない）。"""
+    if not fm_available():
+        raise AskError("fm コマンドがありません（macOS の Apple Intelligence が必要です）")
+    history, user = messages[:-1], messages[-1]["content"]
+    if history:
+        lines = ["これまでの会話:"]
+        for m in history:
+            lines.append(("ユーザー: " if m["role"] == "user" else "アシスタント: ") + m["content"])
+        prompt = "\n".join(lines) + "\n\n今回のユーザーの発言:\n" + user
+    else:
+        prompt = user
+    proc = subprocess.Popen(["fm", "respond", "--model", model or "system", "--instructions", system],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        proc.stdin.write(prompt.encode("utf-8"))
+        proc.stdin.close()
+        reply = bytearray()
+        decoder = _Utf8Stream()
+        while True:
+            chunk = proc.stdout.read1(4096) if hasattr(proc.stdout, "read1") else proc.stdout.read(4096)
+            if not chunk:
+                break
+            reply += chunk
+            emit(decoder.feed(chunk))
+        emit(decoder.flush())
+        err = proc.stderr.read().decode("utf-8", "replace")
+        code = proc.wait()
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    if code != 0:
+        detail = _strip_ansi(err).strip() or f"終了コード {code}"
+        raise AskError(f"fm がエラーを返しました: {detail}")
+    return reply.decode("utf-8", "replace").strip()
+
+
+def run_ollama(messages: list[dict], system: str, model: str, emit) -> str:
+    """Ollama の /api/chat に送る。最後の "done": true が届かなければ途中で切れたとみなす。"""
+    if not model:
+        raise AskError("Ollama のモデルが未指定です（-m か設定ファイルの LLM_OLLAMA_MODEL）")
+    body = {"model": model, "think": False, "stream": True,
+            "messages": [{"role": "system", "content": system}] + messages}
+    req = urllib.request.Request(ollama_url() + "/api/chat", data=json.dumps(body).encode("utf-8"),
+                                 headers={"Content-Type": "application/json"})
+    try:
+        resp = urllib.request.urlopen(req, timeout=600)
+    except urllib.error.HTTPError as e:
+        raise AskError(f"Ollama がエラーを返しました（HTTP {e.code}）: {_ollama_error(e.read())}")
+    except (urllib.error.URLError, OSError) as e:
+        raise AskError(f"Ollama に接続できません（ollama serve は起動中?）: {getattr(e, 'reason', e)}")
+    parts: list[str] = []
+    done = False
+    with resp:
+        for raw in resp:
+            if not raw.strip():
+                continue
+            try:
+                msg = json.loads(raw)
+            except ValueError:
+                raise AskError("Ollama から読めない応答が届きました")
+            if "error" in msg:
+                raise AskError(f"Ollama がエラーを返しました: {msg['error']}")
+            text = (msg.get("message") or {}).get("content") or ""
+            if text:
+                parts.append(text)
+                emit(text)
+            if msg.get("done"):
+                done = True
+                break
+    if not done:
+        raise AskError("Ollama からの応答が途中で切れました")
+    return "".join(parts).strip()
+
+
+def _ollama_error(body: bytes) -> str:
+    try:
+        return json.loads(body).get("error") or body.decode("utf-8", "replace")
+    except ValueError:
+        return body.decode("utf-8", "replace").strip()
+
+
+def _strip_ansi(text: str) -> str:
+    return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)
+
+
+class _Utf8Stream:
+    """バイト列を少しずつ受け取り、文字の途中で切れないように文字列にする。"""
+
+    def __init__(self) -> None:
+        import codecs
+        self._dec = codecs.getincrementaldecoder("utf-8")("replace")
+
+    def feed(self, data: bytes) -> str:
+        return self._dec.decode(data)
+
+    def flush(self) -> str:
+        return self._dec.decode(b"", final=True)
+
+
+def ask_llm(backend: str, messages: list[dict], cfg: dict[str, str], model: str, emit) -> str:
+    system = cfg["ASK_SYSTEM"]
+    if backend == "fm":
+        return run_fm(messages, system, model or cfg["LLM_FM_MODEL"], emit)
+    return run_ollama(messages, system, model or cfg["LLM_OLLAMA_MODEL"], emit)
+
+
+# ---------------------------------------------------------------- 履歴
+
+
+def history_path(session: str) -> Path:
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", session) or session in (".", ".."):
+        raise UsageError(f"会話名に使えるのは英数字と _ . - だけです: {session}")
+    return state_dir() / f"{session}.json"
+
+
+def load_history(path: Path, reset: bool, ttl_min: int) -> list[dict]:
+    if reset or not path.is_file() or path.stat().st_size == 0:
+        return []
+    if time.time() - path.stat().st_mtime > ttl_min * 60:
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        print(f"ask: 会話の履歴を読めないので、新しい会話にします: {path}", file=sys.stderr)
+        return []
+    return [m for m in data if isinstance(m, dict) and m.get("role") in ("user", "assistant")]
+
+
+def save_history(path: Path, messages: list[dict]) -> None:
+    """一時ファイルに書いてから置き換える（途中で失敗しても元の履歴を壊さない）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(messages, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def show_log(session: str) -> int:
+    path = history_path(session)
+    if not path.is_file():
+        print(f"ask: 会話の履歴はありません: {session}", file=sys.stderr)
+        return 1
+    for m in load_history(path, reset=False, ttl_min=10**9):
+        print(f"[{m['role']}] {m['content']}\n")
+    return 0
+
+
+def reset_log(session: str) -> int:
+    history_path(session).unlink(missing_ok=True)
+    return 0
+
+
+# ---------------------------------------------------------------- 入力
+
+
+def read_stdin_if_piped() -> str:
+    """パイプかリダイレクトのときだけ標準入力を読む（端末や /dev/null では待たない）。"""
+    try:
+        mode = os.fstat(sys.stdin.fileno()).st_mode
+    except (OSError, ValueError):
+        return ""
+    if stat.S_ISFIFO(mode) or stat.S_ISREG(mode):
+        return sys.stdin.read()
+    return ""
+
+
+def read_clipboard() -> str:
+    if not shutil.which("pbpaste"):
+        raise AskError("クリップボードを読めません（pbpaste がありません。-c は macOS 専用です）")
+    return subprocess.run(["pbpaste"], capture_output=True, text=True, check=False).stdout
+
+
+def split_chunks(text: str, max_chars: int) -> list[str]:
+    """空行（段落）区切りで max_chars 前後に分ける。``` / ~~~ のコードブロックの途中では切らない。"""
+    chunks: list[str] = []
+    cur: str | None = None
+    in_fence = False
+    for para in text.rstrip("\n").split("\n\n"):
+        if cur is None:
+            cur = para
+        elif not in_fence and len(cur) + len(para) + 2 > max_chars:
+            chunks.append(cur)
+            cur = para
+        else:
+            cur += "\n\n" + para
+        fences = sum(1 for line in para.split("\n") if re.match(r"\s*(```|~~~)", line))
+        if fences % 2 == 1:
+            in_fence = not in_fence
+    if cur is not None:
+        chunks.append(cur)
+    return chunks
+
+
+# ---------------------------------------------------------------- 読み上げ
+
+SPEAK = ROOT / "bin" / "speak"
+
+
+def speech_text(text: str) -> str:
+    """答え（Markdown のことがある）を、読み上げ用の文にする。書式の記号を外し、コードブロックは読まない。"""
+    lines: list[str] = []
+    in_code = False
+    for line in text.splitlines():
+        if re.match(r"\s*(```|~~~)", line):
+            if not in_code:
+                lines.append("コードは省略します。")
+            in_code = not in_code
+            continue
+        if in_code:
+            continue
+        if re.fullmatch(r"[\s|:\-]*-{3,}[\s|:\-]*", line):  # 表の区切りの行
+            continue
+        line = re.sub(r"^\s{0,3}#{1,6}\s*", "", line)  # 見出し
+        line = re.sub(r"^\s*>\s?", "", line)  # 引用
+        line = re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+", "", line)  # リストの記号
+        line = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", line)  # リンクと画像は文字だけ
+        line = re.sub(r"https?://\S+", "URL", line)
+        line = re.sub(r"(\*\*|__|~~)(.+?)\1", r"\2", line)  # 太字・取り消し線
+        line = re.sub(r"(?<![A-Za-z0-9*])\*(?=\S)(.+?)(?<=\S)\*(?!\*)", r"\1", line)  # 斜体（2*3*4 のような式は除く）
+        line = line.replace("`", "").replace("|", " ")
+        lines.append(line)
+    return "\n".join(lines).strip()
+
+
+def speak_aloud(text: str, speed: str = "") -> None:
+    """speak で読み上げる（読み終わるまで待つ）。speed が空なら speak の既定（LLM_SPEAK_SPEED）。"""
+    spoken = speech_text(text)
+    if not spoken:
+        return
+    cmd = [str(SPEAK)] + (["--speed", speed] if speed else [])
+    result = subprocess.run(cmd, input=spoken, text=True, check=False)
+    if result.returncode != 0:
+        raise AskError(f"読み上げに失敗しました（speak の終了コード {result.returncode}）")
+
+
+# ---------------------------------------------------------------- main
+
+
+def parse_args(argv: list[str]) -> dict:
+    opts = {"session": "default", "new": False, "note": "", "files": [], "clip": False,
+            "backend": "", "model": "", "once": False, "speak": False, "speed": "", "text": ""}
+    args = list(argv)
+    while args and args[0].startswith("-") and args[0] != "-":
+        a = args.pop(0)
+        if a in ("-h", "--help"):
+            opts["help"] = True
+            return opts
+        elif a in ("--log", "--reset"):
+            opts["action"] = a[2:]
+            opts["session"] = args.pop(0) if args else "default"
+            if args:
+                raise UsageError(f"{a} の後に余分な引数があります: {' '.join(args)}")
+            return opts
+        elif a == "-n":
+            opts["new"] = True
+        elif a == "-e":
+            opts["note"] = NOTE_EN
+        elif a == "-j":
+            opts["note"] = NOTE_JA
+        elif a == "-c":
+            opts["clip"] = True
+        elif a == "-1":
+            opts["once"] = True
+        elif a == "--speak":
+            opts["speak"] = True
+        elif a == "--speed":
+            if not args:
+                raise UsageError("--speed に倍率が必要です")
+            value = args.pop(0)
+            try:
+                ok = float(value) > 0
+            except ValueError:
+                ok = False
+            if not ok:
+                raise UsageError(f"--speed は正の数で指定してください: {value}")
+            opts["speed"] = value
+        elif a in ("-s", "-f", "-b", "-m"):
+            if not args:
+                raise UsageError(f"{a} に値が必要です")
+            value = args.pop(0)
+            if a == "-s":
+                opts["session"] = value
+            elif a == "-f":
+                p = Path(value)
+                if not p.is_file() or not os.access(p, os.R_OK):
+                    raise UsageError(f"ファイルを読めません: {value}")
+                opts["files"].append(p)
+            elif a == "-b":
+                opts["backend"] = value
+            else:
+                opts["model"] = value
+        elif a == "--":
+            break
+        else:
+            raise UsageError(f"不明なオプション: {a}（ask -h でヘルプ）")
+    if opts["speed"] and not opts["speak"]:
+        raise UsageError("--speed は --speak と一緒に使ってください")
+    opts["text"] = " ".join(args)
+    return opts
+
+
+def build_prompt(opts: dict) -> str:
+    parts = [opts["text"], read_stdin_if_piped()]
+    if opts["clip"]:
+        parts.append(read_clipboard())
+    for p in opts["files"]:
+        parts.append(p.read_text(encoding="utf-8", errors="replace"))
+    return "\n\n".join(s.rstrip("\n") for s in parts if s and s.strip())
+
+
+def main(argv: list[str]) -> int:
+    cfg = load_config()
+    opts = parse_args(argv)
+    if opts.get("help"):
+        print(HELP.format(ttl=cfg["ASK_TTL_MIN"], chunk=cfg["ASK_CHUNK_CHARS"], state=state_dir()))
+        return 0
+    if opts.get("action") == "log":
+        return show_log(opts["session"])
+    if opts.get("action") == "reset":
+        return reset_log(opts["session"])
+
+    prompt = build_prompt(opts)
+    if not prompt.strip():
+        print(HELP.format(ttl=cfg["ASK_TTL_MIN"], chunk=cfg["ASK_CHUNK_CHARS"], state=state_dir()), file=sys.stderr)
+        return 2
+    chunk_chars = int_setting(cfg, "ASK_CHUNK_CHARS")
+    if opts["speak"] and not os.access(SPEAK, os.X_OK):
+        raise AskError(f"--speak には speak が要ります（見つかりません: {SPEAK}）")
+    backend = choose_backend(opts["backend"], cfg)
+
+    out = sys.stdout
+    err_tty = sys.stderr.isatty()
+    last = [""]  # 最後に出した文字（最後に改行を 1 つだけ足すため）
+
+    def emit(text: str) -> None:
+        if text:
+            out.write(text)
+            out.flush()
+            last[0] = text[-1]
+
+    def finish_line() -> None:
+        # 端末でもパイプでも、出力の最後は改行で終える（テキストを出すコマンドの慣例）
+        if last[0] != "\n":
+            emit("\n")
+
+    # 長い翻訳は分割して 1 つずつ訳す（履歴を使わない単発の依頼）
+    if opts["note"] and len(prompt) > chunk_chars:
+        chunks = split_chunks(prompt, chunk_chars)
+        translated: list[str] = []
+        for i, chunk in enumerate(chunks, start=1):
+            if err_tty:
+                print(f"\x1b[2m[{i}/{len(chunks)}]\x1b[0m", file=sys.stderr, flush=True)
+            translated.append(ask_llm(backend, [{"role": "user", "content": opts["note"] + "\n\n" + chunk}],
+                                      cfg, opts["model"], emit))
+            if i < len(chunks):
+                finish_line()
+                emit("\n")
+        finish_line()
+        if err_tty:
+            print(f"\x1b[2m(長文のため {len(chunks)} 分割で翻訳しました。会話の履歴には残していません)\x1b[0m",
+                  file=sys.stderr)
+        if opts["speak"]:
+            speak_aloud("\n\n".join(translated), opts["speed"])
+        return 0
+
+    if len(prompt) > chunk_chars * 3:
+        print(f"ask: 本文が {len(prompt)} 文字あります。長すぎると途中が無視されたり不正確になったりします",
+              file=sys.stderr)
+    user_text = (opts["note"] + "\n\n" + prompt) if opts["note"] else prompt
+
+    if opts["once"]:
+        history: list[dict] = []
+        path = None
+    else:
+        path = history_path(opts["session"])
+        history = load_history(path, opts["new"], int_setting(cfg, "ASK_TTL_MIN"))
+    max_msgs = int_setting(cfg, "ASK_MAX_MSGS")
+    messages = (history + [{"role": "user", "content": user_text}])[-max_msgs:]
+
+    reply = ask_llm(backend, messages, cfg, opts["model"], emit)
+    finish_line()
+    if not reply:
+        raise AskError("答えが空でした")
+    if path is not None:
+        # 読み上げより先に保存する（読み上げの途中で止めても、会話は残る）
+        save_history(path, messages + [{"role": "assistant", "content": reply}])
+    if opts["speak"]:
+        speak_aloud(reply, opts["speed"])
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except UsageError as e:
+        print(f"ask: {e}", file=sys.stderr)
+        sys.exit(2)
+    except AskError as e:
+        print(f"\nask: {e}" if sys.stdout.isatty() else f"ask: {e}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except BrokenPipeError:
+        sys.exit(0)
